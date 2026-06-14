@@ -15,6 +15,7 @@ type Config struct {
 	Upstream       string        // DPP_UPSTREAM (e.g. "unix:///var/run/docker.sock")
 	Default        string        // DPP_DEFAULT ("deny", "allow", or "ask")
 	ConfirmTimeout time.Duration // DPP_CONFIRM_TIMEOUT (default: 30s)
+	ApprovalsFile  string        // DPP_APPROVALS_FILE (path to the YAML approval queue; empty disables it)
 	Rules          []*Rule
 }
 
@@ -50,6 +51,7 @@ func Parse() (*Config, error) {
 		Upstream:       getEnv("DPP_UPSTREAM", "unix:///var/run/docker.sock"),
 		Default:        getEnv("DPP_DEFAULT", "deny"),
 		ConfirmTimeout: 30 * time.Second,
+		ApprovalsFile:  getEnv("DPP_APPROVALS_FILE", ""),
 	}
 
 	if cfg.Default != DecisionAllow && cfg.Default != DecisionDeny && cfg.Default != DecisionAsk {

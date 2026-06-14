@@ -31,6 +31,7 @@ type Engine struct {
 	defaultPolicy string
 	metaCache     *cache.TTLCache[*ContainerMeta]
 	execCache     *cache.TTLCache[string] // exec-id → container-id
+	approvedExecs *cache.TTLCache[bool]   // exec-id → approved at create time
 	upstream      string
 	client        *http.Client
 }
@@ -42,6 +43,7 @@ func NewEngine(cfg *config.Config) *Engine {
 		defaultPolicy: cfg.Default,
 		metaCache:     cache.New[*ContainerMeta](5*time.Second, 1000),
 		execCache:     cache.New[string](5*time.Minute, 10000),
+		approvedExecs: cache.New[bool](5*time.Minute, 10000),
 		upstream:      cfg.Upstream,
 		client:        newUpstreamClient(cfg.Upstream),
 	}
@@ -55,6 +57,13 @@ type Decision struct {
 	RuleName          string
 	RuleDecision      string
 	Container         *ContainerMeta
+
+	// NeverOverride marks denials/asks that are security load-bearing and must
+	// never be upgraded to allow by the approvals file (explicit deny rules,
+	// unknown actions, failed inspects, root/unsafe exec, etc.). The zero value
+	// (false) means an approvals-file approve_always:true may upgrade the
+	// decision — this covers default-policy denials and ask prompts.
+	NeverOverride bool
 }
 
 // Authorize makes an authorization decision for the given request.
@@ -66,7 +75,7 @@ func (e *Engine) Authorize(req *http.Request, class classifier.Classification, b
 
 	// Explicitly deny unclassified/unknown actions regardless of default policy
 	if class.Action == "unknown" {
-		return Decision{Allowed: false, Reason: "unrecognized API endpoint"}
+		return Decision{Allowed: false, Reason: "unrecognized API endpoint", NeverOverride: true}
 	}
 
 	// Track if this is a follow-up exec request (start/resize/inspect)
@@ -75,9 +84,16 @@ func (e *Engine) Authorize(req *http.Request, class classifier.Classification, b
 
 	// For exec.start and exec.resize, resolve exec-id to container-id first
 	if class.Action == "exec.start" || class.Action == "exec.resize" {
-		containerID, ok := e.execCache.Get(class.ID)
+		execID := class.ID // capture before class.ID is overwritten below
+		containerID, ok := e.execCache.Get(execID)
 		if !ok {
-			return Decision{Allowed: false, Reason: "unknown exec id"}
+			return Decision{Allowed: false, Reason: "unknown exec id", NeverOverride: true}
+		}
+		// A follow-up to an exec whose create was approved (rule or file) is part
+		// of that approved operation; its empty body could never match a file
+		// entry, so we authorize it by exec-id here.
+		if approved, ok := e.approvedExecs.Get(execID); ok && approved {
+			return Decision{Allowed: true, Reason: "approved exec follow-up"}
 		}
 		// Re-check with the original exec rules
 		class.Action = "exec"
@@ -87,9 +103,13 @@ func (e *Engine) Authorize(req *http.Request, class classifier.Classification, b
 
 	// For exec.inspect, also resolve and check
 	if class.Action == "exec.inspect" {
-		containerID, ok := e.execCache.Get(class.ID)
+		execID := class.ID // capture before class.ID is overwritten below
+		containerID, ok := e.execCache.Get(execID)
 		if !ok {
-			return Decision{Allowed: false, Reason: "unknown exec id"}
+			return Decision{Allowed: false, Reason: "unknown exec id", NeverOverride: true}
+		}
+		if approved, ok := e.approvedExecs.Get(execID); ok && approved {
+			return Decision{Allowed: true, Reason: "approved exec follow-up"}
 		}
 		class.ID = containerID
 		class.Action = "exec"
@@ -128,7 +148,7 @@ func (e *Engine) Authorize(req *http.Request, class classifier.Classification, b
 		meta, err = e.getContainerMeta(class.ID)
 		if err != nil {
 			log.Printf("WARN: failed to inspect %s: %v", class.ID, err)
-			return Decision{Allowed: false, Reason: "failed to inspect target"}
+			return Decision{Allowed: false, Reason: "failed to inspect target", NeverOverride: true}
 		}
 
 		labelRules, err := config.ParseContainerLabelRules(meta.Labels)
@@ -141,18 +161,10 @@ func (e *Engine) Authorize(req *http.Request, class classifier.Classification, b
 
 	if len(matchingRules) == 0 {
 		if labelRuleErr != nil {
-			return Decision{Allowed: false, Reason: fmt.Sprintf("invalid container label rule: %v", labelRuleErr)}
+			return Decision{Allowed: false, Reason: fmt.Sprintf("invalid container label rule: %v", labelRuleErr), NeverOverride: true}
 		}
 		if class.Action == "exec" {
-			if e.defaultPolicy == config.DecisionAsk {
-				if !isExecFollowup && !e.defaultExecUserSafe(meta, bodyMap) {
-					return Decision{Allowed: false, Reason: "default ask exec requires a non-root user"}
-				}
-				decision, _ := e.defaultDecision()
-				decision.Container = meta
-				return decision
-			}
-			return Decision{Allowed: false, Reason: "exec requires explicit rule"}
+			return e.execDefaultDecision(meta, bodyMap, isExecFollowup)
 		}
 		if decision, decided := e.defaultDecision(); decided {
 			return decision
@@ -166,6 +178,14 @@ func (e *Engine) Authorize(req *http.Request, class classifier.Classification, b
 
 	if labelRuleErr != nil {
 		return Decision{Allowed: false, Reason: fmt.Sprintf("invalid container label rule: %v", labelRuleErr)}
+	}
+
+	// No explicit rule resolved this container. For exec, defer to the default
+	// policy (ask/deny) instead of hard-denying, so registering a narrow exec
+	// allow-rule for one container set does not silently turn DPP_DEFAULT=ask
+	// into deny for every other container.
+	if class.Action == "exec" {
+		return e.execDefaultDecision(meta, bodyMap, isExecFollowup)
 	}
 
 	return Decision{Allowed: false, Reason: "no rule matched"}
@@ -206,6 +226,7 @@ func (e *Engine) applyRuleDecisions(rules []*config.Rule, meta *ContainerMeta, b
 		case config.DecisionDeny:
 			decision.Allowed = false
 			decision.Reason = fmt.Sprintf("rule %q denied", rule.Name)
+			decision.NeverOverride = true
 			return decision, true
 		case config.DecisionAsk:
 			if ask == nil {
@@ -248,6 +269,28 @@ func (e *Engine) defaultExecUserSafe(meta *ContainerMeta, body map[string]interf
 	return !isRootUserOrGroup(userPart, groupPart)
 }
 
+// execDefaultDecision applies the default policy to an exec request that no
+// explicit rule resolved. Under "ask" it prompts (root is still rejected via
+// defaultExecUserSafe); otherwise exec requires an explicit allow rule.
+func (e *Engine) execDefaultDecision(meta *ContainerMeta, body map[string]interface{}, isExecFollowup bool) Decision {
+	if e.defaultPolicy == config.DecisionAsk {
+		if !isExecFollowup && !e.defaultExecUserSafe(meta, body) {
+			return Decision{Allowed: false, Reason: "default ask exec requires a non-root user", NeverOverride: true}
+		}
+		decision, _ := e.defaultDecision()
+		decision.Container = meta
+		return decision
+	}
+	// Default-deny exec. The approvals file may upgrade this only when the exec
+	// user is non-root/safe; a root exec create must never be file-approvable
+	// (this path has no earlier root check under default=deny).
+	return Decision{
+		Allowed:       false,
+		Reason:        "exec requires explicit rule",
+		NeverOverride: !isExecFollowup && !e.defaultExecUserSafe(meta, body),
+	}
+}
+
 func (e *Engine) needsContainerMeta(rules []*config.Rule, class classifier.Classification) bool {
 	if class.Target != "container" || class.ID == "" || class.Action == "create" {
 		return false
@@ -269,6 +312,21 @@ func (e *Engine) needsContainerMeta(rules []*config.Rule, class classifier.Class
 // StoreExecID caches an exec-id → container-id mapping.
 func (e *Engine) StoreExecID(execID, containerID string) {
 	e.execCache.Set(execID, containerID)
+}
+
+// MarkExecApproved records that an exec-id's create was authorized, so the
+// later exec.start/resize/inspect follow-ups (which carry no command/user and
+// thus cannot match an approvals-file entry) are allowed by exec-id.
+func (e *Engine) MarkExecApproved(execID string) {
+	e.approvedExecs.Set(execID, true)
+}
+
+// ContainerMeta returns cached container metadata for id, inspecting upstream on
+// a cache miss. It lets callers (e.g. the approvals layer) learn a container's
+// image without re-implementing inspection; it usually hits the cache populated
+// during Authorize.
+func (e *Engine) ContainerMeta(id string) (*ContainerMeta, error) {
+	return e.getContainerMeta(id)
 }
 
 // findRules returns rules that have the given action and target.

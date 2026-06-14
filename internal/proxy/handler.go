@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/danielvolz/docker-permission-proxy/internal/approvals"
 	"github.com/danielvolz/docker-permission-proxy/internal/authz"
 	"github.com/danielvolz/docker-permission-proxy/internal/classifier"
 	"github.com/danielvolz/docker-permission-proxy/internal/config"
@@ -33,6 +34,7 @@ type Handler struct {
 	proxy     *httputil.ReverseProxy
 	upstream  string
 	confirmer confirm.Confirmer
+	approvals *approvals.Store // nil when DPP_APPROVALS_FILE is unset
 }
 
 // NewHandler creates a new proxy handler.
@@ -74,11 +76,18 @@ func NewHandler(cfg *config.Config) *Handler {
 		}
 	}
 
+	var approvalStore *approvals.Store
+	if cfg.ApprovalsFile != "" {
+		approvalStore = approvals.New(cfg.ApprovalsFile)
+		log.Printf("CONFIG approvals queue enabled at %s", cfg.ApprovalsFile)
+	}
+
 	return &Handler{
 		engine:    engine,
 		proxy:     proxy,
 		upstream:  upstream,
 		confirmer: confirm.NewDesktop(cfg.ConfirmTimeout),
+		approvals: approvalStore,
 	}
 }
 
@@ -118,6 +127,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	// Authorize
 	decision := h.engine.Authorize(req, class, body)
+
+	// Approvals queue: record every non-system request and, when its entry has
+	// been flipped to approve_always, upgrade an otherwise overridable decision.
+	// Internal exec follow-ups (start/resize/inspect) carry no command/user and
+	// are authorized by exec-id, so they are not recorded as approvable actions.
+	if h.approvals != nil && class.Target != "system" && class.Action != "unknown" && !isExecFollowupAction(class.Action) {
+		decision = h.applyApprovals(req, class, decision, body)
+	}
 
 	if decision.NeedsConfirmation {
 		confirmReq := h.confirmationRequest(req, class, decision, body)
@@ -225,6 +242,64 @@ func (h *Handler) confirmationRequest(req *http.Request, class classifier.Classi
 		Message:    strings.Join(lines, "\n"),
 		Details:    details,
 	}
+}
+
+// applyApprovals records the request in the approval queue and, if its entry is
+// flipped to approve_always, upgrades an overridable decision to allow. The
+// container image is the matching scope for container ops (so a grant applies
+// across instances of the same image); volume/network ops scope on the resource
+// name. An upstream inspect is only paid for when the decision is not already
+// allowed (i.e. when an override could actually apply), keeping read paths cheap.
+func (h *Handler) applyApprovals(req *http.Request, class classifier.Classification, decision authz.Decision, body []byte) authz.Decision {
+	bodyMap := map[string]interface{}{}
+	if len(body) > 0 {
+		_ = json.Unmarshal(body, &bodyMap)
+	}
+
+	image, name := "", ""
+	switch {
+	case class.Target == "container" && class.Action == "create":
+		image, _ = bodyMap["Image"].(string)
+	case class.Target == "container":
+		if decision.Container != nil {
+			image = decision.Container.Image
+		} else if class.ID != "" && !decision.Allowed {
+			if meta, err := h.engine.ContainerMeta(class.ID); err == nil {
+				image = meta.Image
+			}
+		}
+	case class.Target == "image":
+		image = class.ID
+		if image == "" {
+			// Pull carries the image ref in the query, not the path.
+			if ref := req.URL.Query().Get("fromImage"); ref != "" {
+				if tag := req.URL.Query().Get("tag"); tag != "" {
+					ref += ":" + tag
+				}
+				image = ref
+			}
+		}
+	default:
+		name = class.ID
+	}
+
+	user, _ := bodyMap["User"].(string)
+	approveAlways := h.approvals.Record(approvals.Entry{
+		Action:      class.Action,
+		Target:      class.Target,
+		Image:       image,
+		Name:        name,
+		User:        user,
+		Command:     commandFromBody(bodyMap),
+		Description: describeCommand(req, class, bodyMap),
+	})
+
+	if approveAlways && !decision.Allowed && !decision.NeverOverride {
+		decision.Allowed = true
+		decision.NeedsConfirmation = false
+		decision.Reason = "approved via approvals file"
+	}
+	return decision
 }
 
 func describeCommand(req *http.Request, class classifier.Classification, body map[string]interface{}) string {
@@ -372,6 +447,14 @@ func (h *Handler) handleExecCreate(w http.ResponseWriter, req *http.Request, con
 		}
 		if err := json.Unmarshal(rec.body.Bytes(), &execResp); err == nil && execResp.ID != "" {
 			h.engine.StoreExecID(execResp.ID, containerID)
+			// This is only reached for an already-allowed exec create, so its
+			// follow-ups (start/resize/inspect) belong to an authorized session.
+			// Marking the exec-id lets them through even when approval came from
+			// the file rather than a rule (root creates are denied earlier, so a
+			// root exec-id can never be marked here).
+			if h.approvals != nil {
+				h.engine.MarkExecApproved(execResp.ID)
+			}
 			shortID := execResp.ID
 			if len(shortID) > 12 {
 				shortID = shortID[:12]
@@ -447,6 +530,17 @@ func (h *Handler) handleUpgrade(w http.ResponseWriter, req *http.Request) {
 		upstreamConn.Close()
 	}
 	<-done
+}
+
+// isExecFollowupAction reports whether the action is an internal exec follow-up
+// (resolved by exec-id) rather than a user-meaningful, approvable action.
+func isExecFollowupAction(action string) bool {
+	switch action {
+	case "exec.start", "exec.resize", "exec.inspect":
+		return true
+	default:
+		return false
+	}
 }
 
 // needsBodyInspection returns true if the action requires reading the request body.

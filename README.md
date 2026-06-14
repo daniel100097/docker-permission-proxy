@@ -78,6 +78,7 @@ docker run --rm \
 | `DPP_UPSTREAM` | `unix:///var/run/docker.sock` | Upstream Docker daemon endpoint. Usually `unix:///var/run/docker.sock`. |
 | `DPP_DEFAULT` | `deny` | Default policy for recognized, non-exec requests without a matching rule. Must be `deny`, `allow`, or `ask`. |
 | `DPP_CONFIRM_TIMEOUT` | `30s` | Maximum time to wait for the dialog response. Uses Go duration syntax. |
+| `DPP_APPROVALS_FILE` | _(unset)_ | Path to a YAML approval queue. When set, every request is recorded there and entries flipped to `approve_always: true` are allowed without a rule or dialog. Unset disables the feature. See [Approval Queue](#approval-queue). |
 
 Unknown Docker API endpoints are always denied, even with `DPP_DEFAULT=allow` or
 `DPP_DEFAULT=ask`.
@@ -370,14 +371,73 @@ request, action, target, and an approximate Docker command such as
 does not support actions, times out, or the notification is rejected/closed, the
 Docker request is denied.
 
-The notification exposes `Approve`, `Approve All Pending`, and `Deny`. `Approve
-All Pending` drains the current confirmation backlog, so a burst of Docker API
-requests does not need one click per request.
+The notification exposes `Approve`, `Approve All 30s`, and `Deny`. `Approve All
+30s` approves the current request and automatically approves all confirmation
+requests that arrive during the next 30 seconds.
 
 The `user: "1000:1000"` setting matters because `/run/user/1000` is normally
 private to UID 1000. Change the UID/GID if your desktop session uses a different
 account. If Docker socket access then fails, add the host Docker socket group
 with `group_add`.
+
+## Approval Queue
+
+Set `DPP_APPROVALS_FILE` to a writable path to turn on the approval queue — a
+self-populating allowlist you edit by hand instead of writing rules.
+
+How it works:
+
+1. The proxy records **every** Docker request it sees (system endpoints like
+   `_ping`/`version`/`events` excluded) as one entry in the YAML file, with
+   `approve_always: false`.
+2. You open the file and flip the entries you want to stand approve to
+   `approve_always: true`.
+3. The next request that matches an approved entry is **allowed** — no rule, no
+   desktop dialog. Edits are picked up live; no restart needed.
+
+An entry matches a request only when **all** of these are equal: `action`,
+`target`, `image`, `name`, `user`, and `command`. Container operations are keyed
+on the **image** (so a grant applies to every container started from that image,
+not one specific container); volume/network operations are keyed on the resource
+`name`; image operations on the image ref. `user` and `command` come from `exec`
+(and create) requests, so a grant is scoped to exactly one command, on one image,
+for one user.
+
+```yaml
+# DPP_APPROVALS_FILE — flip approve_always to true to auto-allow a match.
+- action: start
+  target: container
+  image: nginx:latest
+  approve_always: true        # always allow starting any nginx:latest container
+  description: docker container start web
+  first_seen: 2026-06-14T09:15:02Z
+
+- action: exec
+  target: container
+  image: postgres:16
+  user: "1000"
+  command: psql -U app
+  approve_always: false       # still denied/prompted until you flip this
+  description: docker exec --user 1000 db psql -U app
+  first_seen: 2026-06-14T09:16:40Z
+```
+
+Safety and precedence:
+
+- The file can only **add** allowances. It never overrides an explicit `deny`
+  rule, an unknown endpoint, or a failed inspection.
+- **Root exec is never approvable** through the file — root users/groups stay
+  denied exactly as in `ask` mode, even if you flip the entry to `true`.
+- A `true` entry overrides a `deny`-by-default and skips the `ask` dialog; a
+  `false` entry leaves the normal decision (rule / default / dialog) untouched.
+- Reads fail closed: if the file is missing, unreadable, or malformed, nothing is
+  auto-approved (a warning is logged) — a broken file never silently allows.
+- Writes are append-only, so your comments and hand edits are preserved. Grants
+  persist in the file until you remove them. The file is the audit trail.
+
+Edits to an entry's `approve_always` apply on the next matching request. To
+**revoke** a grant, set it back to `false` (or delete the entry). Run the proxy
+as a single instance per file — there is no cross-process file lock.
 
 ### Container-Local Restart Opt-In
 

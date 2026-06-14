@@ -13,12 +13,19 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       # Direct desktop confirmation support for Wayland/GNOME/KDE.
       - /run/user/1000:/run/user/1000
+      # Approval queue (optional). Create the file first so Docker bind-mounts a
+      # file, not a directory: `touch ./approvals.yaml`. See DPP_APPROVALS_FILE.
+      # - ./approvals.yaml:/data/approvals.yaml
     environment:
       # Listener configuration
       DPP_LISTEN: "tcp://0.0.0.0:2375"
       DPP_UPSTREAM: "unix:///var/run/docker.sock"
       DPP_DEFAULT: "deny"
       DPP_CONFIRM_TIMEOUT: "30s"
+      # Approval queue (optional): auto-records every request to this YAML file;
+      # flip an entry's approve_always to true to allow it without a rule/dialog.
+      # Requires the bind mount above. Leave unset to disable.
+      # DPP_APPROVALS_FILE: "/data/approvals.yaml"
       XDG_RUNTIME_DIR: "/run/user/1000"
       DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus"
       WAYLAND_DISPLAY: "${WAYLAND_DISPLAY:-wayland-0}"
