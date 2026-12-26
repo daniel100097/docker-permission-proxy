@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" width="64" height="64" alt="Docker Permission Proxy logo">
+
 # Docker Permission Proxy (DPP)
 
 Docker Permission Proxy is a Docker socket proxy written in Go. It accepts Docker

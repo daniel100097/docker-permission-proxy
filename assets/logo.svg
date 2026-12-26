@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Docker Permission Proxy</title>
+  <rect width="64" height="64" rx="14" fill="#1e40af"/>
+  <path d="M32 8l20 7v15c0 13-8 21-20 26C20 51 12 43 12 30V15z" fill="#fff"/>
+  <rect x="20" y="21" width="24" height="17" rx="2.5" fill="#1e40af"/>
+  <path d="M26 25.5v8m6-8v8m6-8v8" stroke="#fff" stroke-width="2.5" stroke-linecap="round"/>
+  <circle cx="46" cy="46" r="10" fill="#22c55e" stroke="#1e40af" stroke-width="3"/>
+  <path d="m41.5 46 3.2 3.2 5.8-6" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
